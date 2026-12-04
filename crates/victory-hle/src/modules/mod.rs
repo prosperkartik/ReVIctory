@@ -21,6 +21,7 @@ pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
+pub mod glyphs;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;

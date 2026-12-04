@@ -609,6 +609,13 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
     }
+    // What the player is in, for the second keyboard and mouse layout
+    // (player_context.rs; only with that layout on): read only.
+    #[cfg(windows)]
+    if execute {
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { crate::player_context::install(image.base(), image.info()) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

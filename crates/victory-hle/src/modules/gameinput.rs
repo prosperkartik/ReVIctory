@@ -3,6 +3,11 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
+//!
+//! Opt-in, a second keyboard and mouse layout (`kbm`, ported from mandy,
+//! GPL-3.0, by way of our Vesper port): one table on foot and one in a
+//! vehicle, the mouse buttons in them, and mouse look that a click in the
+//! window starts (`VICTORY_KBM_PC=gta`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -20,6 +25,13 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+
+mod kbm;
+
+pub use kbm::{
+    PlayerContext, driving_controls, layout_on, player_context, player_context_wanted,
+    set_player_context,
+};
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -56,6 +68,13 @@ const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
+
+/// The mouse buttons as the `kbm` layout sees them: pseudo keys (virtual
+/// keys 1 and 2), put in the key list by the host source while the window
+/// holds the mouse, and taken out again before the keyboard device reports
+/// its keys.
+const VK_MOUSE_LEFT: u8 = 0x01;
+const VK_MOUSE_RIGHT: u8 = 0x02;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
@@ -543,6 +562,90 @@ struct State {
     running: Vec<(u64, ThreadId)>,
 }
 
+/// Mouse look of the `kbm` layout (after mandy's, GPL-3.0). The title turns
+/// its camera with the right stick only, so while the window holds the mouse
+/// its motion becomes a right-stick push: the speed over the last `tau`
+/// seconds, over `full_speed` pixels a second is the push, lifted past the
+/// title's dead zone and shaped by `curve` (below 1 makes slow motion count
+/// for more, against the title's own stick curve).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LookTune {
+    full_speed: f32,
+    dead: f32,
+    curve: f32,
+    tau: f32,
+    invert_y: bool,
+}
+
+#[cfg(any(windows, test))]
+impl LookTune {
+    /// The speed of a full push at sensitivity 1: 1600 pixels a second.
+    const FULL_SPEED: f32 = 1600.0;
+
+    /// Sensitivity and inverted y are the live ones (`VICTORY_MOUSE_SENS`,
+    /// `VICTORY_MOUSE_INVERT_Y`, the `~` menu); `VICTORY_KBM_MOUSE_DEADZONE`
+    /// (0.24; 0..0.9) and `VICTORY_KBM_MOUSE_CURVE` (0.6; 0.2..2) shape it.
+    #[cfg(windows)]
+    fn now() -> LookTune {
+        static SHAPE: LazyLock<(f32, f32)> = LazyLock::new(|| {
+            let num = |name: &str, default: f32, lo: f32, hi: f32| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .map_or(default, |v| v.clamp(lo, hi))
+            };
+            (
+                num("VICTORY_KBM_MOUSE_DEADZONE", 0.24, 0.0, 0.9),
+                num("VICTORY_KBM_MOUSE_CURVE", 0.6, 0.2, 2.0),
+            )
+        });
+        let (dead, curve) = *SHAPE;
+        LookTune {
+            full_speed: Self::FULL_SPEED / mouse_sens(),
+            dead,
+            curve,
+            tau: 0.04,
+            invert_y: mouse_invert_y(),
+        }
+    }
+}
+
+/// The mouse's recent motion for [`LookTune`]: the samples of the last `tau`
+/// seconds (a moving window, so the stick lets go `tau` after the mouse
+/// stops, however fast it went).
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, Default)]
+struct WindowLook {
+    samples: VecDeque<(f32, i64, i64)>,
+}
+
+#[cfg(any(windows, test))]
+impl WindowLook {
+    /// Takes the motion since the last sample, `dt` seconds ago, and gives
+    /// the right stick (x right, y up).
+    fn step(&mut self, dx: i64, dy: i64, dt: f32, tune: &LookTune) -> (f32, f32) {
+        let dt = dt.clamp(0.001, 0.1);
+        self.samples.push_back((dt, dx, dy));
+        let mut span: f32 = self.samples.iter().map(|s| s.0).sum();
+        while self.samples.len() > 1 && span - self.samples[0].0 >= tune.tau {
+            span -= self.samples[0].0;
+            self.samples.pop_front();
+        }
+        let (mx, my) = self.samples.iter().fold((0, 0), |(x, y), s| (x + s.1, y + s.2));
+        let (vx, vy) = (mx as f32 / span, my as f32 / span);
+        let sx = vx / tune.full_speed;
+        let sy = if tune.invert_y { vy } else { -vy } / tune.full_speed;
+        let push = sx.hypot(sy);
+        if push < 0.004 {
+            return (0.0, 0.0);
+        }
+        let out = tune.dead + (1.0 - tune.dead) * push.min(1.0).powf(tune.curve);
+        (sx / push * out, sy / push * out)
+    }
+}
+
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
@@ -551,6 +654,9 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// The keyboard and mouse half of the stand-in pad (`kbm`; with its
+    /// layout off, the table of before), asked once a poll.
+    kbm: Mutex<kbm::Kbm>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -574,7 +680,13 @@ fn now() -> u64 {
 }
 
 impl Hub {
+    /// A hub with the stand-in pad of before (the `kbm` layout off).
+    #[cfg(test)]
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        Hub::with(source, one_pad, kbm::Config::default())
+    }
+
+    fn with(source: Box<dyn Source>, one_pad: bool, keys: kbm::Config) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -583,6 +695,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            kbm: Mutex::new(kbm::Kbm::new(keys)),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -603,7 +716,7 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, one_pad());
+        let hub = Hub::with(source, one_pad(), kbm::Config::from_env());
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -649,10 +762,20 @@ impl Hub {
                     *pad = merged(*pad, synth);
                 }
         }
+        let stand_in = self.stand_in(&keys, mouse);
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+            .poll(&self.devices, self.one_pad, pads, keys, stand_in);
         self.deliver(events);
+    }
+
+    /// The stand-in pad of this poll: the keys (and, with the `kbm` layout,
+    /// the mouse buttons among them) by their table, with the mouse's pad.
+    /// Asked once a poll, as the `kbm` layout keeps what it saw last.
+    fn stand_in(&self, keys: &[KeyState], mouse: PadState) -> PadState {
+        let now = now();
+        let keys = lock(&self.kbm).pad(keys, kbm::measured(now), now);
+        merged(keys, mouse)
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -697,11 +820,13 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
-        mouse: PadState,
+        stand_in: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let stand_in = merged(fallback(&keys), mouse);
+        // The mouse buttons' pseudo keys (`kbm`) fed the stand-in pad only.
+        let mut keys = keys;
+        keys.retain(|k| k.virtual_key != VK_MOUSE_LEFT && k.virtual_key != VK_MOUSE_RIGHT);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1344,7 +1469,7 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1358,11 +1483,17 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId, HTCLIENT,
+        ClipCursor, GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId, HTCLIENT,
         PostMessageW, SetCursorPos, WINDOWINFO, WM_MOUSEMOVE, WM_SETCURSOR,
     };
 
     use super::*;
+
+    /// Keys the `kbm` layout's mouse look reads itself (virtual keys).
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    const VK_ESCAPE: i32 = 0x1B;
+    const VK_F2: i32 = 0x71;
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
@@ -1411,9 +1542,121 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+        /// The `kbm` layout's mouse look: the click that took the mouse is
+        /// not the title's; the left button counts again once it is up.
+        swallow_left: bool,
+        left_was: bool,
+        window_look: WindowLook,
+        look_sampled: Option<Instant>,
     }
 
     impl Host {
+        /// The `kbm` layout's mouse look (after mandy's): a click in the
+        /// window, or F2, makes the window hold the mouse (that click is not
+        /// the title's); Esc, P, F2, the `~` menu, another window in front or
+        /// a pad taking over gives it back. While held, the cursor is hidden,
+        /// kept in the window and put back at its centre each poll, and its
+        /// motion is the right stick ([`WindowLook`]).
+        fn look_pad(&mut self, active: bool) -> PadState {
+            let key_down = |vk: i32| {
+                // SAFETY: plain async key state query.
+                unsafe { GetAsyncKeyState(vk) < 0 }
+            };
+            let left = key_down(VK_LBUTTON);
+            let clicked = left && !self.left_was;
+            self.left_was = left;
+            if self.swallow_left && !left {
+                self.swallow_left = false;
+            }
+            let f2 = key_down(VK_F2);
+            let f2_pressed = f2 && !self.toggle_was_down;
+            self.toggle_was_down = f2;
+            let window = foreground_window();
+            let held = window.filter(|_| active);
+            let Some(hwnd) = held else {
+                self.free_look(window, "menu open, focus lost or a pad took over");
+                return PadState::default();
+            };
+            let Some((c_left, c_top, c_right, c_bottom)) = client_rect_screen(hwnd) else {
+                self.free_look(Some(hwnd), "client unavailable");
+                return PadState::default();
+            };
+            let mut pos = POINT::default();
+            // SAFETY: valid pointer to our initialized POINT.
+            if unsafe { GetCursorPos(&mut pos) } == 0 {
+                return PadState::default();
+            }
+            let just_taken = !self.mouse_locked;
+            if just_taken {
+                let inside =
+                    (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+                if !(clicked && inside || f2_pressed) {
+                    return PadState::default();
+                }
+                self.set_mouse_locked(true, Some(hwnd));
+                self.swallow_left = clicked;
+                self.window_look = WindowLook::default();
+                self.look_sampled = None;
+                tracing::info!("mouse look: the window holds the mouse (Esc, P or F2 frees it)");
+            } else if key_down(VK_ESCAPE) || key_down(i32::from(b'P')) || f2_pressed {
+                self.free_look(Some(hwnd), "Esc, P or F2");
+                return PadState::default();
+            }
+            // The cursor is put back at the centre after each sample, so its
+            // distance from where it settled is the motion; the first sample
+            // after taking the mouse starts from wherever the cursor was.
+            let motion = if just_taken {
+                (0, 0)
+            } else {
+                (pos.x - self.anchor.0, pos.y - self.anchor.1)
+            };
+            let client = RECT {
+                left: c_left,
+                top: c_top,
+                right: c_right,
+                bottom: c_bottom,
+            };
+            // SAFETY: a rectangle on screen: the cursor stays in our window
+            // while it holds the mouse.
+            unsafe { ClipCursor(&client) };
+            let centre = (c_left + (c_right - c_left) / 2, c_top + (c_bottom - c_top) / 2);
+            match recenter_cursor(centre.0, centre.1) {
+                Some(anchor) => self.anchor = anchor,
+                None => {
+                    self.free_look(Some(hwnd), "cursor warp failed");
+                    return PadState::default();
+                }
+            }
+            let now = Instant::now();
+            let dt = self
+                .look_sampled
+                .replace(now)
+                .map_or(POLL, |at| now.saturating_duration_since(at));
+            let (right_x, right_y) = self.window_look.step(
+                i64::from(motion.0),
+                i64::from(motion.1),
+                dt.as_secs_f32(),
+                &LookTune::now(),
+            );
+            PadState {
+                right_x,
+                right_y,
+                ..Default::default()
+            }
+        }
+
+        /// Gives the mouse back (the `kbm` layout's mouse look).
+        fn free_look(&mut self, hwnd: Option<HWND>, reason: &'static str) {
+            if self.mouse_locked {
+                self.set_mouse_locked(false, hwnd);
+                // SAFETY: null frees the cursor.
+                unsafe { ClipCursor(std::ptr::null()) };
+                tracing::info!(reason, "mouse look: the mouse is free");
+            }
+            self.window_look = WindowLook::default();
+            self.look_sampled = None;
+        }
+
         fn set_mouse_locked(&mut self, locked: bool, hwnd: Option<HWND>) {
             if self.mouse_locked == locked {
                 return;
@@ -1462,11 +1705,12 @@ mod host {
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
-            // to the pad (the title's start screen) saw nothing.
+            // to the pad (the title's start screen) saw nothing. (With the
+            // `kbm` layout on, its on-foot table's buttons.)
             #[cfg(feature = "diagnostics")]
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                    if let Some(button) = kbm::scripted_button(vk) {
                         pad.buttons |= button;
                     }
                 }
@@ -1488,6 +1732,21 @@ mod host {
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
                 down.extend(held);
+                // The `kbm` layout: the mouse buttons are keys of its tables
+                // (pseudo keys, kept from the keyboard device) while the
+                // window holds the mouse, and not the click that took it.
+                if layout_on() && self.mouse_locked {
+                    // SAFETY: plain queries.
+                    let (left, right) = unsafe {
+                        (GetAsyncKeyState(VK_LBUTTON) < 0, GetAsyncKeyState(VK_RBUTTON) < 0)
+                    };
+                    if left && !self.swallow_left {
+                        down.push(VK_MOUSE_LEFT);
+                    }
+                    if right {
+                        down.push(VK_MOUSE_RIGHT);
+                    }
+                }
             }
             down.into_iter()
                 .map(|vk| KeyState {
@@ -1511,6 +1770,11 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
+            // The `kbm` layout has a mouse look of its own, and its mouse
+            // buttons are keys of its tables (`keys`).
+            if layout_on() {
+                return self.look_pad(active);
+            }
             if !gta_kbm() || !active {
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
@@ -1807,6 +2071,16 @@ mod tests {
     fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
+        hub.poll();
+        (hub, host)
+    }
+
+    /// A hub whose stand-in pad has the `kbm` layout `keys`. No test sets the
+    /// player's context (it is one for the process): the hubs here see it
+    /// unknown, and `kbm`'s own tests hand theirs in.
+    fn fake_layout(one_pad: bool, keys: kbm::Config) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let hub = Hub::with(Box::new(Fake(Arc::clone(&host))), one_pad, keys);
         hub.poll();
         (hub, host)
     }
@@ -2281,6 +2555,161 @@ mod tests {
         );
         assert_eq!(buttons.update([false, false, false], false), [false; 3]);
     }
+
+    #[test]
+    fn the_stand_in_pad_is_the_kbm_layout_in_both_pad_modes() {
+        let newest = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+            Value::Pad(p) => *p,
+            Value::Keys(_) => unreachable!(),
+        };
+        for one_pad in [false, true] {
+            // On foot (nobody says what the player is in): W walks, the mouse
+            // shoots and aims, and the mouse look stick is the camera beside
+            // them.
+            let (hub, host) = fake_layout(one_pad, kbm::Config::on());
+            {
+                let mut h = host.lock().unwrap();
+                h.keys = vec![key(b'W'), key(VK_MOUSE_LEFT), key(VK_MOUSE_RIGHT), key(0x20), key(0xA0)];
+                h.mouse = PadState {
+                    right_x: 0.5,
+                    right_y: -0.25,
+                    ..Default::default()
+                };
+            }
+            hub.poll();
+            assert_eq!(
+                newest(hub),
+                PadState {
+                    buttons: A | LEFT_STICK,
+                    left_y: 1.0,
+                    left_trigger: 1.0,
+                    right_trigger: 1.0,
+                    right_x: 0.5,
+                    right_y: -0.25,
+                    ..Default::default()
+                }
+            );
+            // The driving table (forced, as `VICTORY_KBM_DRIVE=on` does): W is
+            // the accelerator, the left mouse button shoots from the vehicle,
+            // Left Shift leans.
+            let driving = kbm::Config {
+                drive: kbm::Drive::On,
+                settle: 0,
+                ..kbm::Config::on()
+            };
+            let (hub, host) = fake_layout(one_pad, driving);
+            host.lock().unwrap().keys =
+                vec![key(b'W'), key(b'A'), key(VK_MOUSE_LEFT), key(0x20), key(0xA0)];
+            hub.poll();
+            assert_eq!(
+                newest(hub),
+                PadState {
+                    buttons: A | RIGHT_SHOULDER,
+                    left_x: -1.0,
+                    left_y: 1.0,
+                    right_trigger: 1.0,
+                    ..Default::default()
+                }
+            );
+        }
+        // The context is unknown here, and saying so again changes nothing.
+        set_player_context(PlayerContext::Unknown);
+        assert_eq!(player_context(), PlayerContext::Unknown);
+    }
+
+    #[test]
+    fn mouse_buttons_feed_the_layout_and_stay_off_the_keyboard() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_layout(one_pad, kbm::Config::on());
+            let log = Log::default();
+            register(hub, GAMEPAD_KIND, 2, &log);
+            host.lock().unwrap().keys = vec![key(VK_MOUSE_LEFT), key(b'D')];
+            hub.poll();
+            let state = hub.state();
+            match &state.slots[FALLBACK].history.back().unwrap().value {
+                Value::Pad(p) => assert_eq!((p.right_trigger, p.left_x), (1.0, 1.0)),
+                Value::Keys(_) => unreachable!(),
+            }
+            // The pseudo keys feed the pad only: the keyboard device never
+            // lists them.
+            match &state.slots[KEYBOARD].history.back().unwrap().value {
+                Value::Keys(k) => {
+                    assert_eq!(k.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [b'D'])
+                }
+                Value::Pad(_) => unreachable!(),
+            }
+        }
+        // With the layout off, the stand-in pad is the table of before, where
+        // the mouse's pseudo keys are nothing.
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(VK_MOUSE_LEFT), key(VK_MOUSE_RIGHT), key(b'D')];
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(
+            pad(r),
+            fallback(&[key(VK_MOUSE_LEFT), key(VK_MOUSE_RIGHT), key(b'D')])
+        );
+        assert_eq!(
+            (pad(r).left_trigger, pad(r).right_trigger, pad(r).left_x),
+            (0.0, 0.0, 1.0)
+        );
+        release(r);
+    }
+
+    #[test]
+    fn mouse_look_turns_speed_into_a_stick_past_the_dead_zone() {
+        let tune = LookTune {
+            full_speed: LookTune::FULL_SPEED,
+            dead: 0.24,
+            curve: 0.6,
+            tau: 0.04,
+            invert_y: false,
+        };
+        let mut look = WindowLook::default();
+        // Still: centred.
+        assert_eq!(look.step(0, 0, 0.008, &tune), (0.0, 0.0));
+        // A steady 800 px/s to the right and up settles at half speed: right
+        // and up, past the dead zone.
+        let mut stick = (0.0, 0.0);
+        for _ in 0..40 {
+            stick = look.step(4, -4, 0.005, &tune);
+        }
+        assert!(stick.0 > 0.24 && stick.1 > 0.24 && stick.0 < 1.0, "{stick:?}");
+        assert!((stick.0 - stick.1).abs() < 1e-4, "diagonal stays diagonal: {stick:?}");
+        // A fast flick saturates at a full push.
+        for _ in 0..40 {
+            stick = look.step(100, 0, 0.008, &tune);
+        }
+        assert!((stick.0 - 1.0).abs() < 1e-3 && stick.1.abs() < 0.05, "{stick:?}");
+        // Stopping lets go within about a tenth of a second.
+        for _ in 0..15 {
+            stick = look.step(0, 0, 0.008, &tune);
+        }
+        assert_eq!(stick, (0.0, 0.0));
+        // Inverted y: moving the mouse up looks down.
+        let inverted = LookTune {
+            invert_y: true,
+            ..tune
+        };
+        let mut look = WindowLook::default();
+        for _ in 0..40 {
+            stick = look.step(0, -6, 0.008, &inverted);
+        }
+        assert!(stick.1 < -0.24, "{stick:?}");
+        // Twice the sensitivity: half the speed for the same push.
+        let fast = LookTune {
+            full_speed: LookTune::FULL_SPEED / 2.0,
+            ..tune
+        };
+        let (mut slow_look, mut fast_look) = (WindowLook::default(), WindowLook::default());
+        let (mut slow, mut quick) = ((0.0, 0.0), (0.0, 0.0));
+        for _ in 0..40 {
+            slow = slow_look.step(2, 0, 0.008, &tune);
+            quick = fast_look.step(2, 0, 0.008, &fast);
+        }
+        assert!(quick.0 > slow.0 && slow.0 > 0.24, "{slow:?} {quick:?}");
+    }
+
 
     #[test]
     fn physical_controller_takeover_disarms_mouse_pad_when_not_one_pad() {

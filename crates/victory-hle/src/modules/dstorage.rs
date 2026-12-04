@@ -150,7 +150,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, archive: kept.clone() });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -284,6 +284,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// The path the title opened (its archive's name is what `glyphs` asks).
+    archive: String,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -1832,6 +1834,18 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    // Keyboard button prompts in place of the title's Xbox ones (`glyphs`, from mandy).
+    if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB
+        && let Some(movie) = glyph_movie(request)
+    {
+        return into_destination(request, size, |out| {
+            let n = movie.len().min(out.len());
+            out[..n].copy_from_slice(&movie[..n]);
+            out[n..].fill(0);
+            Ok(out.len())
+        })
+        .map_err(|hr| fail(hr, "serving the keyboard glyph movie"));
+    }
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
@@ -2101,6 +2115,13 @@ static READS: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// Nanoseconds this worker's request has spent reading its file so far.
     static READ_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The replacement for the title's button prompt movie, when this request reads it (`glyphs`).
+fn glyph_movie(request: &Request) -> Option<&'static [u8]> {
+    // SAFETY: a file object we created (not a memory source); the title keeps it open.
+    let file = unsafe { &*request.source.cast::<Instance<File>>() };
+    super::glyphs::replacement(&file.state.archive, request.offset, request.destination_size, super::gameinput::layout_on)
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
