@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, VK_MOUSE_LEFT, VK_MOUSE_RIGHT, X, Y,
+    RIGHT_STICK, UP, VIEW, VK_MOUSE_LEFT, VK_MOUSE_MIDDLE, VK_MOUSE_RIGHT, X, Y,
 };
 
 const VK_BACK: u8 = 0x08;
@@ -55,6 +55,8 @@ const VK_RMENU: u8 = 0xA5;
 
 /// The key that enters and leaves a vehicle (Y on the pad, in both tables).
 const VK_ENTER_EXIT: u8 = b'F';
+/// Mouse flight on and off, in a vehicle.
+const VK_FLY: u8 = b'V';
 /// Keys that give nothing while an Alt key is down: with it they are shortcuts of Windows.
 const WITH_ALT: [u8; 4] = [VK_TAB, VK_RETURN, VK_SPACE, VK_ESCAPE];
 
@@ -168,6 +170,8 @@ const SHARED: &[Bind] = &[
     (VK_TAB, To::Button(LEFT_SHOULDER)),
     // Look behind; zoom while aiming.
     (b'C', To::Button(RIGHT_STICK)),
+    // Focus (the title's prompt: both sticks clicked together) in one press, on foot and in a vehicle alike.
+    (VK_MOUSE_MIDDLE, To::Button(LEFT_STICK | RIGHT_STICK)),
     // Pause: Esc and P.
     (VK_ESCAPE, To::Button(MENU)),
     (b'P', To::Button(MENU)),
@@ -425,6 +429,9 @@ pub(super) struct Kbm {
     latched: Keys,
     /// Until then (microseconds) no key that changes with the table counts.
     settle_until: u64,
+    /// Mouse flight: in a vehicle, V hands the mouse from the camera to the left stick (roll and pitch), for
+    /// aircraft; V again, or leaving the vehicle, gives it back.
+    flying: bool,
 }
 
 impl Kbm {
@@ -438,7 +445,13 @@ impl Kbm {
             down: Keys::default(),
             latched: Keys::default(),
             settle_until: 0,
+            flying: false,
         }
+    }
+
+    /// Whether the mouse flies (see [`Kbm::flying`]'s field): the host's mouse pad is then the left stick.
+    pub(super) fn flying(&self) -> bool {
+        self.flying
     }
 
     /// The pad the keys held make, with the context measured now (`now`: microseconds). With the layout off, the
@@ -489,6 +502,14 @@ impl Kbm {
                 if wanted { "driving" } else { "on-foot" }
             );
         }
+        let fly = self.driving && (self.flying != pressed(VK_FLY));
+        if fly != self.flying {
+            self.flying = fly;
+            tracing::info!(
+                "keyboard and mouse: the mouse {} (V)",
+                if fly { "flies: roll and pitch" } else { "is the camera again" }
+            );
+        }
         self.latched = self.latched.both(&down);
         self.down = down;
         let settling = now < self.settle_until;
@@ -510,6 +531,21 @@ impl Kbm {
         } else {
             measured
         }
+    }
+}
+
+/// The mouse's pad while it flies: its motion is the left stick (x roll, y pitch: the mouse pushed forward is the
+/// stick pushed forward, nose down, as Shift; `VICTORY_FLY_INVERT=1` turns that round), and the camera stays still.
+pub(super) fn fly(mouse: PadState) -> PadState {
+    static INVERT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_FLY_INVERT").is_ok_and(|v| v.trim() == "1")
+    });
+    PadState {
+        left_x: mouse.right_x,
+        left_y: if *INVERT { -mouse.right_y } else { mouse.right_y },
+        right_x: 0.0,
+        right_y: 0.0,
+        ..mouse
     }
 }
 
@@ -628,9 +664,12 @@ mod tests {
             (VK_BACK, B),
             (b'Z', DOWN),
             (b'Y', Y),
+            (VK_MOUSE_MIDDLE, LEFT_STICK | RIGHT_STICK),
         ] {
             assert_eq!(foot(&[key]), button(bit), "key {key:#x}");
         }
+        // Focus is the middle button in a vehicle too.
+        assert_eq!(car(&[VK_MOUSE_MIDDLE]), button(LEFT_STICK | RIGHT_STICK));
         assert_eq!(
             foot(b"IL"),
             PadState {
@@ -788,6 +827,48 @@ mod tests {
     /// The two rules the layout stands on, read off the tables: no table makes a mouse button the accelerator or
     /// the brake, and no table makes W or S a shot.
     #[test]
+    fn v_makes_the_mouse_fly_in_a_vehicle_only() {
+        let mut k = Kbm::new(Config::on());
+        let v = keys(&[b'V']);
+        let none = keys(&[]);
+        // On foot V does nothing.
+        k.pad(&v, FOOT, 0);
+        k.pad(&none, FOOT, MS);
+        assert!(!k.flying());
+        // In a vehicle a press of V turns it on, once however long it is held, and the next press off.
+        k.pad(&none, CAR, 2 * MS);
+        k.pad(&v, CAR, 1000 * MS);
+        assert!(k.flying());
+        k.pad(&v, CAR, 1100 * MS);
+        assert!(k.flying());
+        k.pad(&none, CAR, 1200 * MS);
+        k.pad(&v, CAR, 1300 * MS);
+        assert!(!k.flying());
+        // Leaving the vehicle ends it.
+        k.pad(&none, CAR, 1400 * MS);
+        k.pad(&v, CAR, 1500 * MS);
+        assert!(k.flying());
+        k.pad(&none, FOOT, 1600 * MS);
+        assert!(!k.flying());
+        // The mouse's motion becomes the left stick.
+        let flown = fly(PadState {
+            right_x: 0.5,
+            right_y: -0.25,
+            buttons: A,
+            ..Default::default()
+        });
+        assert_eq!(
+            flown,
+            PadState {
+                left_x: 0.5,
+                left_y: -0.25,
+                buttons: A,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
     fn the_mouse_never_drives_and_w_never_shoots() {
         for mouse in [VK_MOUSE_LEFT, VK_MOUSE_RIGHT] {
             assert!(
@@ -825,7 +906,7 @@ mod tests {
             assert!(changes(key), "key {key:#x}");
         }
         for key in [
-            b'A', b'D', VK_SPACE, b'F', b'R', b'C', VK_TAB, VK_ESCAPE, VK_UP, b'M', b'V',
+            b'A', b'D', VK_SPACE, b'F', b'R', b'C', VK_TAB, VK_ESCAPE, VK_UP, b'M', b'V', VK_MOUSE_MIDDLE,
         ] {
             assert!(!changes(key), "key {key:#x}");
         }
