@@ -75,9 +75,10 @@ const DEVICES: usize = PADS + 2;
 /// The mouse buttons as the `kbm` layout sees them: pseudo keys (virtual
 /// keys 1 and 2), put in the key list by the host source while the window
 /// holds the mouse, and taken out again before the keyboard device reports
-/// its keys.
+/// its keys. The middle button is virtual key 4, as in Windows.
 const VK_MOUSE_LEFT: u8 = 0x01;
 const VK_MOUSE_RIGHT: u8 = 0x02;
+const VK_MOUSE_MIDDLE: u8 = 0x04;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
@@ -916,7 +917,9 @@ impl Hub {
     /// Asked once a poll, as the `kbm` layout keeps what it saw last.
     fn stand_in(&self, keys: &[KeyState], mouse: PadState) -> PadState {
         let now = now();
-        let keys = lock(&self.kbm).pad(keys, kbm::measured(now), now);
+        let mut layout = lock(&self.kbm);
+        let keys = layout.pad(keys, kbm::measured(now), now);
+        let mouse = if layout.flying() { kbm::fly(mouse) } else { mouse };
         merged(keys, mouse)
     }
 
@@ -968,7 +971,7 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         // The mouse buttons' pseudo keys (`kbm`) fed the stand-in pad only.
         let mut keys = keys;
-        keys.retain(|k| k.virtual_key != VK_MOUSE_LEFT && k.virtual_key != VK_MOUSE_RIGHT);
+        keys.retain(|k| ![VK_MOUSE_LEFT, VK_MOUSE_RIGHT, VK_MOUSE_MIDDLE].contains(&k.virtual_key));
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1634,6 +1637,7 @@ mod host {
     /// Keys the `kbm` layout's mouse look reads itself (virtual keys).
     const VK_LBUTTON: i32 = 0x01;
     const VK_RBUTTON: i32 = 0x02;
+    const VK_MBUTTON: i32 = 0x04;
     const VK_ESCAPE: i32 = 0x1B;
     const VK_F2: i32 = 0x71;
 
@@ -1926,14 +1930,21 @@ mod host {
                 // window holds the mouse, and not the click that took it.
                 if layout_on() && self.mouse_locked {
                     // SAFETY: plain queries.
-                    let (left, right) = unsafe {
-                        (GetAsyncKeyState(VK_LBUTTON) < 0, GetAsyncKeyState(VK_RBUTTON) < 0)
+                    let (left, right, middle) = unsafe {
+                        (
+                            GetAsyncKeyState(VK_LBUTTON) < 0,
+                            GetAsyncKeyState(VK_RBUTTON) < 0,
+                            GetAsyncKeyState(VK_MBUTTON) < 0,
+                        )
                     };
                     if left && !self.swallow_left {
                         down.push(VK_MOUSE_LEFT);
                     }
                     if right {
                         down.push(VK_MOUSE_RIGHT);
+                    }
+                    if middle {
+                        down.push(VK_MOUSE_MIDDLE);
                     }
                 }
             }
