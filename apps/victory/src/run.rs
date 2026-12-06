@@ -377,11 +377,19 @@ pub fn run(
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {
         use crate::prompts::{CodeOffset, HookOffsets, PointerOffset, Style};
+        // The second keyboard and mouse layout (`VICTORY_KBM_PC=gta`): its
+        // prompts are key caps unless VICTORY_PROMPTS says otherwise, and they
+        // name its on-foot keys, not the stand-in pad's.
+        let kbm_layout = victory_hle::modules::gameinput::layout_on();
         let style = match std::env::var("VICTORY_PROMPTS") {
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
             Ok(style) if style.eq_ignore_ascii_case("keyboard") => Some(Style::KeyCaps),
+            Err(std::env::VarError::NotPresent) if kbm_layout => Some(Style::KeyCaps),
             _ => None,
         };
+        if kbm_layout && style == Some(Style::KeyCaps) {
+            crate::prompts::use_bound_keys(victory_hle::modules::gameinput::prompt_keys());
+        }
         // The hook reads addresses that are fixed in this title build only.
         const SUPPORTED: &str =
             "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -640,6 +648,13 @@ pub fn run(
         // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
         // SAFETY: as above.
         unsafe { victory_loader::haptics::apply_asked(image.base(), size) };
+    }
+    // What the player is in, for the second keyboard and mouse layout
+    // (player_context.rs; only with that layout on): read only.
+    #[cfg(windows)]
+    if execute {
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { crate::player_context::install(image.base(), image.info()) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
